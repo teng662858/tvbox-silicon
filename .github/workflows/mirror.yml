@@ -1,0 +1,63 @@
+name: Sync upstream main
+on:
+  schedule:
+    - cron: '0 2,14 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: mirror-main
+  cancel-in-progress: false
+jobs:
+  mirror:
+    if: github.repository == 'teng662858/tvbox-silicon' && github.ref == 'refs/heads/mirror-automation' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: mirror
+    steps:
+      - name: Validate upstream and fast-forward public main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init --bare -q repo.git
+          cd repo.git
+          git remote add upstream https://github.com/jo32/tvbox-silicon.git
+          git remote add fork "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --quiet --no-tags upstream refs/heads/main:refs/heads/source
+          git fetch --quiet --no-tags fork refs/heads/main:refs/heads/previous
+          git merge-base --is-ancestor previous source
+          git diff --quiet previous source -- .github/workflows
+          target=$(git rev-parse source)
+          if [[ $(git rev-parse previous) != "$target" ]]; then
+            git -c credential.helper='!gh auth git-credential' push fork refs/heads/source:refs/heads/main
+          fi
+          [[ $(git ls-remote --exit-code fork refs/heads/main | cut -f1) == "$target" ]]
+          echo "Public main verified at $target" >> "$GITHUB_STEP_SUMMARY"
+      - name: Deliver verified upstream commit
+        env:
+          DESTINATION: ${{ secrets.MIRROR_DESTINATION }}
+          DEPLOY_KEY: ${{ secrets.MIRROR_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd repo.git
+          [[ "$DESTINATION" =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+$ && -n "$DEPLOY_KEY" ]]
+          d=$(mktemp -d)
+          trap 'rm -f "$d/key" "$d/hosts"; rmdir "$d"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$d/key"
+          unset DEPLOY_KEY
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$d/hosts"
+          export GIT_SSH_COMMAND="ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -i $d/key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$d/hosts"
+          dest="git@github.com:$DESTINATION.git"
+          head_sha() { git ls-remote --exit-code "$dest" refs/heads/main 2>/dev/null | cut -f1; }
+          before=$(head_sha)
+          [[ "$before" =~ ^[0-9a-f]{40}$ ]]
+          target=$(git rev-parse source)
+          if [[ "$before" != "$target" ]]; then
+            git merge-base --is-ancestor "$before" source 2>/dev/null
+            git diff --quiet "$before" source -- .github/workflows
+            git push "$dest" refs/heads/source:refs/heads/main >/dev/null 2>&1
+          fi
+          [[ $(head_sha) == "$target" ]]
+          echo "Delivery verified" >> "$GITHUB_STEP_SUMMARY"
