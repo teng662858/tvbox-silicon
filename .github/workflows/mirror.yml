@@ -16,6 +16,7 @@ jobs:
     environment: mirror
     steps:
       - name: Validate upstream and fast-forward public main
+        id: public_sync
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -61,3 +62,49 @@ jobs:
           fi
           [[ $(head_sha) == "$target" ]]
           echo "Delivery verified" >> "$GITHUB_STEP_SUMMARY"
+      - name: Record public mirror health after 30 quiet days
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_CHECK: ${{ steps.public_sync.outcome }}
+        shell: python
+        run: |
+          import datetime as dt
+          import contextlib, os, pathlib, subprocess, tempfile
+
+          def run(*cmd):
+              return subprocess.check_output(cmd, text=True).strip()
+
+          def git(*args):
+              return run("git", "-c", "credential.helper=!gh auth git-credential", *args)
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          assert repo == "teng662858/tvbox-silicon"
+          ref = "refs/heads/mirror-status"
+          with tempfile.TemporaryDirectory() as tmp, open(os.environ["GITHUB_STEP_SUMMARY"], "a") as report, contextlib.chdir(tmp):
+              git("init", "-q", "-b", "mirror-status")
+              git("remote", "add", "origin", f"https://github.com/{repo}.git")
+              now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+              previous = git("ls-remote", "--refs", "origin", ref)
+              if previous:
+                  pushed = run("gh", "api", "repos/" + repo, "--jq", ".pushed_at")
+                  last = dt.datetime.fromisoformat(pushed.replace("Z", "+00:00"))
+                  if now - last < dt.timedelta(days=30):
+                      print("Recent push: status unchanged.", file=report)
+                      raise SystemExit(0)
+                  git("fetch", "--quiet", "--no-tags", "--depth=1", "origin", ref)
+                  if git("rev-parse", "FETCH_HEAD") != previous.split()[0] or git("ls-tree", "--name-only", "FETCH_HEAD") != "STATUS.md":
+                      raise RuntimeError("Review status branch")
+                  git("update-ref", ref, "FETCH_HEAD")
+              result = os.environ["PUBLIC_CHECK"]
+              pathlib.Path("STATUS.md").write_text(
+                  f"# Public mirror health\n\nChecked at {now.isoformat()}\n\nPublic main verification: {result}\n",
+                  encoding="utf-8")
+              git("add", "--", "STATUS.md")
+              git("-c", "user.name=github-actions[bot]", "-c",
+                  "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                  "commit", "-q", "-m", "Record public mirror health")
+              git("push", "--quiet", "origin", "HEAD:" + ref)
+              if git("ls-remote", "--refs", "origin", ref).split()[0] != git("rev-parse", "HEAD"):
+                  raise RuntimeError("Status verification failed")
+              print("Published verified public health record.", file=report)
